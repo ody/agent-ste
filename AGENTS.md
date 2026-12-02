@@ -74,7 +74,8 @@ and this project calls them.
 - Run `./scripts/build-dist.sh` after any change to `src/`. It writes `dist/`.
 - `dist/` is a build artifact, not a source file. `.gitignore` holds it, so do
   not commit it. `npm publish` builds it first through `prepublishOnly`, so the
-  npm release still ships it.
+  npm release still ships it. A Pi git install builds it through `prepare`,
+  which needs Gleam on `PATH`.
 - Add no target-specific FFI. It closes the Erlang option.
 
 ## Where a rule lives

@@ -183,6 +183,9 @@ A linter that reads broken settings and reports a pass gives a false result.
 pi install npm:agent-ste
 ```
 
+A git install runs the build through `prepare`. Install Gleam on that machine
+first, then run `pi install git:github.com/<owner>/agent-ste`.
+
 The package also appears in the [pi gallery](https://pi.dev/packages).
 
 ### Claude Code
