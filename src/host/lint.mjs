@@ -12,7 +12,14 @@
  */
 
 import * as engine from "../../dist/ste/ste.mjs";
-import { bashMessage, bashMessageLabel, lintableText } from "./select.mjs";
+import {
+  bashMessage,
+  bashMessageLabel,
+  lintableText,
+  supportsPath,
+} from "./select.mjs";
+
+export { supportsPath };
 
 /** Every rule name the roster holds. A host checks a config against this. */
 export function ruleNames() {

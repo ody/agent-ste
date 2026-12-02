@@ -1,5 +1,8 @@
 // Every rule call goes through src/host/lint.mjs. The hook in bin/ste-hook.mjs
 // calls the same module, so the two hosts cannot drift apart.
+import { readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Text } from "@earendil-works/pi-tui";
 import { loadConfig } from "./src/host/config.mjs";
@@ -16,14 +19,15 @@ import {
   replySubject,
   ruleNames,
   summarise,
+  supportsPath,
 } from "./src/host/lint.mjs";
 
 // Reads `.ste.json` from the project, if the project holds one. A broken file
 // gives a warning and the built-in severities. Blocking every write over a
 // setting file is worse than reading the defaults.
-function settings() {
+function settings(cwd = process.cwd()) {
   try {
-    return { config: loadConfig(process.cwd(), ruleNames()) };
+    return { config: loadConfig(cwd, ruleNames()) };
   } catch (error) {
     return { config: { rules: {} }, fault: error.message };
   }
@@ -38,7 +42,6 @@ const STRICT_NOTE = [
   "Call `say` directly. Do not call it through codemode or another tool.",
   "Write no prose outside that tool.",
   "",
-  "You can call `ste_lint` directly or through codemode before you call `say`.",
   "A hard violation blocks the call before the user reads the text.",
   "Read the reason, rewrite the text, then call the tool again.",
 ].join("\n");
@@ -46,19 +49,93 @@ const STRICT_NOTE = [
 // A cap on same-run notes. Each note needs a new violation, and the cap stops a
 // long run from filling the context with notes.
 const NOTE_CAP = 3;
+const STATE_TYPE = "ste-state";
 
 export default function steExtension(pi) {
-  const { config, fault } = settings();
-  const compiled = newEngine(config);
+  const { config, fault: initialFault } = settings();
+  let compiled = newEngine(config);
+  let fault = initialFault;
   let enabled = true;
   let strict = false;
 
-  if (fault) {
-    pi.on("session_start", (_event, ctx) => {
-      ctx.ui.notify(`STE config: ${fault}`, "warn");
-      return undefined;
-    });
+  function persistState() {
+    if (typeof pi.appendEntry === "function") {
+      pi.appendEntry(STATE_TYPE, { strict });
+    }
   }
+
+  function restoreState(ctx) {
+    const manager = ctx.sessionManager;
+    const entries = typeof manager?.getBranch === "function"
+      ? manager.getBranch()
+      : manager?.getEntries?.() ?? [];
+    const state = entries
+      .filter((entry) => entry.type === "custom" && entry.customType === STATE_TYPE)
+      .at(-1);
+    strict = state?.data?.strict === true;
+  }
+
+  // Reconcile tool state without an update when the mode and tools already agree.
+  function syncSayTool() {
+    if (
+      typeof pi.getActiveTools !== "function" ||
+      typeof pi.setActiveTools !== "function"
+    ) {
+      return true;
+    }
+    try {
+      const active = pi.getActiveTools();
+      if (active.includes("say") === strict) {
+        return true;
+      }
+      const next = strict
+        ? [...new Set([...active, "say"])]
+        : active.filter((name) => name !== "say");
+      pi.setActiveTools(next);
+      return pi.getActiveTools().includes("say") === strict;
+    } catch {
+      return false;
+    }
+  }
+
+  function reconcileSay(ctx) {
+    const requested = strict;
+    if (syncSayTool()) {
+      return true;
+    }
+    strict = false;
+    if (requested) {
+      syncSayTool();
+    }
+    persistState();
+    ctx.ui.notify(
+      requested
+        ? "STE strict needs the say tool. Check the active tool settings."
+        : "STE could not deactivate the say tool.",
+      "warning",
+    );
+    return false;
+  }
+
+  pi.on("session_start", (_event, ctx) => {
+    restoreState(ctx);
+    if (ctx.cwd !== undefined && resolve(ctx.cwd) !== resolve(process.cwd())) {
+      const next = settings(ctx.cwd);
+      compiled = newEngine(next.config);
+      fault = next.fault;
+    }
+    if (fault) {
+      ctx.ui.notify(`STE config: ${fault}`, "warning");
+    }
+    reconcileSay(ctx);
+    return undefined;
+  });
+
+  pi.on("session_tree", (_event, ctx) => {
+    restoreState(ctx);
+    reconcileSay(ctx);
+    return undefined;
+  });
 
   function report(ctx, violations) {
     const { hard, soft } = summarise(violations);
@@ -75,12 +152,18 @@ export default function steExtension(pi) {
       if (word === "strict" || word === "strict on") {
         enabled = true;
         strict = true;
-        ctx.ui.notify("STE strict: send every reply through the say tool", "info");
+        if (reconcileSay(ctx)) {
+          persistState();
+          ctx.ui.notify("STE strict: send every reply through the say tool", "info");
+        }
         return;
       }
       if (word === "strict off") {
         strict = false;
-        ctx.ui.notify("STE strict off", "info");
+        if (reconcileSay(ctx)) {
+          persistState();
+          ctx.ui.notify("STE strict off", "info");
+        }
         return;
       }
       enabled = word === "" ? !enabled : word !== "off";
@@ -88,7 +171,10 @@ export default function steExtension(pi) {
         strict = false;
         ctx.ui.setStatus("ste", undefined);
       }
-      ctx.ui.notify(`STE ${enabled ? "enabled" : "disabled"}`, "info");
+      if (reconcileSay(ctx)) {
+        persistState();
+        ctx.ui.notify(`STE ${enabled ? "enabled" : "disabled"}`, "info");
+      }
     },
   });
 
@@ -96,20 +182,42 @@ export default function steExtension(pi) {
     name: "ste_lint",
     label: "STE lint",
     description:
-      "Check text against Simplified Technical English. Use this before you " +
-      "write prose, a comment, or a commit message.",
+      "Check one existing file on disk against Simplified Technical English. " +
+      "Use this to check a file, not a reply or a draft.",
+    annotations: {
+      readOnlyHint: true,
+      idempotentHint: true,
+      destructiveHint: false,
+      openWorldHint: false,
+    },
     // A TypeBox schema is a plain JSON Schema object at runtime. Writing it out
     // drops the `typebox` import, which pi supplies but a local test runner does
     // not.
     parameters: {
       type: "object",
       properties: {
-        text: { type: "string", description: "The text to check" },
+        path: { type: "string", minLength: 1, description: "The file to check" },
       },
-      required: ["text"],
+      required: ["path"],
     },
-    async execute(_id, params) {
-      const violations = lint(compiled, params.text);
+    async execute(_id, params, signal, _onUpdate, ctx) {
+      signal?.throwIfAborted();
+      const path = lintPath(params.path, ctx?.cwd ?? process.cwd());
+      const info = await stat(path);
+      signal?.throwIfAborted();
+      if (!info.isFile()) {
+        throw new Error(`ste_lint: not a file: ${path}`);
+      }
+      if (!supportsPath(path)) {
+        return {
+          content: [{ type: "text", text: "No lintable prose." }],
+          details: { path, violations: [] },
+        };
+      }
+      const content = await readFile(path, { encoding: "utf8", signal });
+      const subject = fileSubject(path, content);
+      const violations =
+        subject === undefined ? [] : lint(compiled, subject.text);
       const { hard, soft } = summarise(violations);
       return {
         content: [
@@ -121,7 +229,7 @@ export default function steExtension(pi) {
                 : `${hard} hard, ${soft} soft:\n${format(violations)}`,
           },
         ],
-        details: { violations },
+        details: { path, violations },
       };
     },
   });
@@ -132,6 +240,7 @@ export default function steExtension(pi) {
     name: "say",
     label: "Say",
     exposure: "model-only",
+    defaultActive: false,
     description:
       "Send prose to the user. In STE strict mode, use this for every reply. " +
       "Call this tool directly, not through codemode or another tool. " +
@@ -174,9 +283,19 @@ export default function steExtension(pi) {
   });
 
   // Layer 1: the rules reach the model, built from the same table the linter uses.
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
+    reconcileSay(ctx);
     // Pi before 0.86.0 has no prompt sections.
-    const sections = event.systemPromptOptions?.sections;
+    const options = event.systemPromptOptions;
+    const sections = options?.sections;
+    const selected = options?.selectedTools;
+    if (Array.isArray(selected)) {
+      const next = selected.filter((name) => name !== "say");
+      if (strict) {
+        next.push("say");
+      }
+      selected.splice(0, selected.length, ...next);
+    }
     if (!enabled) {
       return undefined;
     }
@@ -262,9 +381,6 @@ export default function steExtension(pi) {
     if (text.trim() !== "") {
       const violations = lint(compiled, text);
       report(ctx, violations);
-      // `replyReport` in the settings picks the severity this note carries. The
-      // default holds a heuristic quiet, since a soft rule such as passive
-      // voice would otherwise send a note on almost every turn.
       pending.push(...replyFaults(compiled, replySubject(text) ?? { text }));
     }
 
@@ -291,6 +407,17 @@ export default function steExtension(pi) {
     ctx.ui.setStatus("ste", undefined);
     pending = [];
   });
+}
+
+/** Resolves the file argument of ste_lint against the session directory. */
+function lintPath(rawPath, cwd) {
+  let path = rawPath.startsWith("@") ? rawPath.slice(1) : rawPath;
+  if (path === "~") {
+    path = homedir();
+  } else if (path.startsWith("~/") || path.startsWith("~\\")) {
+    path = join(homedir(), path.slice(2));
+  }
+  return resolve(cwd, path);
 }
 
 /** What, if anything, the linter should read from this tool call. */

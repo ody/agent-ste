@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,34 +12,45 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import steExtension from "../../extension.mjs";
 
-async function withSession(mode, run) {
+async function withSession(mode, run, options = {}) {
   const directory = await mkdtemp(join(tmpdir(), "agent-ste-exposure-"));
   let session;
   try {
     const settingsManager = SettingsManager.inMemory({
-      defaultTools: ["codemode", "say", "ste_lint"],
+      defaultTools: ["codemode", "ste_lint"],
     });
-    const resourceLoader = new DefaultResourceLoader({
-      cwd: directory,
-      agentDir: directory,
-      settingsManager,
-      noExtensions: true,
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-      extensionFactories: [steExtension, createCodemodeExtension({ mode })],
-    });
-    await resourceLoader.reload();
-    assert.deepEqual(resourceLoader.getExtensions().errors, []);
-    ({ session } = await createAgentSession({
-      cwd: directory,
-      agentDir: directory,
-      resourceLoader,
-      settingsManager,
-      sessionManager: SessionManager.inMemory(directory),
-    }));
-    await run(session);
+    const sessionManager = SessionManager.inMemory(directory);
+    const open = async () => {
+      const resourceLoader = new DefaultResourceLoader({
+        cwd: directory,
+        agentDir: directory,
+        settingsManager,
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        extensionFactories: [steExtension, createCodemodeExtension({ mode })],
+      });
+      await resourceLoader.reload();
+      assert.deepEqual(resourceLoader.getExtensions().errors, []);
+      ({ session } = await createAgentSession({
+        cwd: directory,
+        agentDir: directory,
+        resourceLoader,
+        settingsManager,
+        sessionManager,
+        ...options,
+      }));
+      await session.bindExtensions({});
+    };
+    const restart = async () => {
+      session.dispose();
+      await open();
+      return session;
+    };
+    await open();
+    await run(session, directory, restart);
   } finally {
     session?.dispose();
     await rm(directory, { recursive: true, force: true });
@@ -71,8 +82,12 @@ async function callCodemode(session, id, code) {
 }
 
 for (const mode of ["on", "only"]) {
-  test(`say stays direct and outside codemode in ${mode} mode`, async () => {
+  test(`say follows strict mode and stays outside codemode in ${mode} mode`, async () => {
     await withSession(mode, async (session) => {
+      assert.ok(!session.getActiveToolNames().includes("say"));
+      assert.ok(!session.getCallableToolNames().includes("say"));
+
+      await session.prompt("/ste strict");
       assert.ok(session.getActiveToolNames().includes("say"));
       assert.ok(!session.getCallableToolNames().includes("say"));
       const say = session.agent.state.tools.find((tool) => tool.name === "say");
@@ -95,21 +110,61 @@ for (const mode of ["on", "only"]) {
       );
       assert.equal(nested.isError, true);
       assert.match(nested.text, /tools\.say does not exist/);
+
+      await session.prompt("/ste strict off");
+      assert.ok(!session.getActiveToolNames().includes("say"));
+      assert.ok(!session.getCallableToolNames().includes("say"));
     });
   });
 
-  test(`ste_lint stays callable directly and through codemode in ${mode} mode`, async () => {
-    await withSession(mode, async (session) => {
+  test(`strict mode survives a session restart in ${mode} mode`, async () => {
+    await withSession(mode, async (session, _directory, restart) => {
+      await session.prompt("/ste strict");
+      assert.ok(session.getActiveToolNames().includes("say"));
+
+      session = await restart();
+      const state = session.sessionManager.getBranch()
+        .filter((entry) => entry.type === "custom" && entry.customType === "ste-state")
+        .at(-1);
+      assert.equal(state.data.strict, true);
+      assert.ok(session.getActiveToolNames().includes("say"));
+      await session.prompt("/ste strict off");
+      session = await restart();
+      assert.ok(!session.getActiveToolNames().includes("say"));
+    });
+  });
+
+  test(`say cannot activate outside the allowed tools in ${mode} mode`, async () => {
+    for (const options of [
+      { excludeTools: ["say"] },
+      { tools: ["codemode", "ste_lint"] },
+    ]) {
+      await withSession(mode, async (session) => {
+        await session.prompt("/ste strict");
+        assert.ok(!session.getActiveToolNames().includes("say"));
+        const state = session.sessionManager.getBranch()
+          .filter((entry) => entry.type === "custom" && entry.customType === "ste-state")
+          .at(-1);
+        assert.equal(state.data.strict, false);
+      }, options);
+    }
+  });
+
+  test(`ste_lint checks files directly and through codemode in ${mode} mode`, async () => {
+    await withSession(mode, async (session, directory) => {
+      await writeFile(join(directory, "notes.md"), "The check passed.");
       assert.ok(session.getActiveToolNames().includes("ste_lint"));
       assert.ok(session.getCallableToolNames().includes("ste_lint"));
       const lint = session.agent.state.tools.find((tool) => tool.name === "ste_lint");
-      const result = await lint.execute("lint-direct", { text: "The check passed." });
+      const result = await lint.execute(
+        "lint-direct", { path: "notes.md" }, undefined, undefined, { cwd: directory },
+      );
       assert.equal(result.content[0].text, "No violation.");
 
       const nested = await callCodemode(
         session,
         "lint-nested",
-        'text(await tools.ste_lint({ text: "The check passed." }));',
+        'text(await tools.ste_lint({ path: "notes.md" }));',
       );
       assert.notEqual(nested.isError, true, nested.text);
       assert.match(nested.text, /No violation\./);

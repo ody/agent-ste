@@ -605,6 +605,23 @@ pub fn the_prompt_names_every_rule_test() {
 
 // --- which text the linter may read ---
 
+pub fn supported_file_types_test() {
+  ["notes.md", "code.ts", "settings.yml"]
+  |> list.map(select.supports_path)
+  |> should.equal([True, True, True])
+}
+
+pub fn unsupported_file_types_test() {
+  ["data.json", ".bashrc", "C:\\repo\\.yaml"]
+  |> list.map(select.supports_path)
+  |> should.equal([False, False, False])
+}
+
+pub fn a_windows_path_reads_its_real_extension_test() {
+  select.supports_path("C:\\repo\\notes.MD")
+  |> should.be_true
+}
+
 pub fn a_prose_file_reads_whole_test() {
   select.lintable_text("notes.md", "We must utilize it.")
   |> should.equal("We must utilize it.")
@@ -630,6 +647,16 @@ pub fn a_slash_comment_reads_and_the_code_blanks_test() {
 pub fn a_hash_comment_reads_test() {
   select.lintable_text("a.py", "x = 1  # Utilize it.")
   |> should.equal("         Utilize it.")
+}
+
+pub fn comments_after_the_first_line_read_test() {
+  select.lintable_text(
+    "a.ts",
+    "const a = 1;\n// Utilize it.\nconst b = 2;\n/* Initiate it. */",
+  )
+  |> string.split(on: "\n")
+  |> list.map(string.trim)
+  |> should.equal(["", "Utilize it.", "", "Initiate it."])
 }
 
 /// A colon in front of the marker names a scheme, so a URL starts no comment.

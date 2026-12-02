@@ -34,6 +34,14 @@ const hash_extensions = [
   ".sh", ".bash", ".zsh", ".py", ".rb", ".yml", ".yaml", ".toml", ".just",
 ]
 
+/// True when the linter can read prose from this file type.
+pub fn supports_path(path: String) -> Bool {
+  case kind_of(extension_of(path)) {
+    Opaque -> False
+    _ -> True
+  }
+}
+
 /// The lintable view of a file. An empty string means the file holds no prose.
 pub fn lintable_text(path: String, content: String) -> String {
   case kind_of(extension_of(path)) {
@@ -68,6 +76,7 @@ fn kind_of(extension: String) -> Kind {
 fn extension_of(path: String) -> String {
   let base =
     path
+    |> string.replace(each: "\\", with: "/")
     |> string.split(on: "/")
     |> list.last
     |> result.unwrap(or: path)
@@ -114,7 +123,7 @@ fn read_line(reader: Reader) {
 
     case in_template {
       True -> #(!flips, blank(line))
-      False -> #(!flips, take_comment(reader.marker, line))
+      False -> #(flips, take_comment(reader.marker, line))
     }
   }
 }
@@ -223,29 +232,26 @@ fn blank_leading_star(line: String) -> String {
 
 /// Joins two masks. A character wins over a space at the same column.
 fn merge(left: String, right: String) -> String {
-  let other = string.split(right, on: "\n")
-
-  string.split(left, on: "\n")
-  |> list.index_map(fn(line, index) {
-    let mate = other |> list.drop(index) |> list.first |> result.unwrap(or: "")
-    merge_line(line, mate)
-  })
+  list.map2(
+    string.split(left, on: "\n"),
+    string.split(right, on: "\n"),
+    merge_line,
+  )
   |> string.join(with: "\n")
 }
 
 fn merge_line(line: String, mate: String) -> String {
-  let mate_graphemes = string.to_graphemes(mate)
+  let characters = string.to_graphemes(line)
+  let merged = list.map2(characters, string.to_graphemes(mate), merge_character)
+  let rest = list.drop(characters, list.length(merged))
 
-  string.to_graphemes(line)
-  |> list.index_map(fn(character, column) {
-    case character {
-      " " ->
-        mate_graphemes
-        |> list.drop(column)
-        |> list.first
-        |> result.unwrap(or: " ")
-      _ -> character
-    }
-  })
+  list.append(merged, rest)
   |> string.join(with: "")
+}
+
+fn merge_character(left: String, right: String) -> String {
+  case left {
+    " " -> right
+    _ -> left
+  }
 }

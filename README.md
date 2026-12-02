@@ -213,7 +213,7 @@ Exit code 1 means a hard fault. Use it in a pre-commit hook or in CI.
 
 Both hosts start the same way. Normal mode blocks a write and a commit message.
 It reads each reply too, and it hands the faults to the agent before its next
-answer. It hides nothing and blocks no reply.
+answer. It hides nothing, blocks no reply, and keeps `say` inactive in Pi.
 
 Strict mode goes further, and the two hosts differ here. In pi the agent sends
 every reply through one tool, and a hard fault blocks that call. You never read
@@ -221,8 +221,12 @@ the bad text. Claude Code streams a reply before any hook runs. A block there
 asks for a rewrite, and you read the first answer anyway. Turn strict on for a
 document review, and leave it off for normal work.
 
-In pi, the `say` tool hides its draft arguments. It shows the accepted reply
-once as Markdown. A blocked call shows the STE errors.
+Pi activates `say` for strict mode and deactivates it afterward. The tool hides
+its draft arguments and shows the accepted reply once as Markdown. A blocked
+call shows the STE errors.
+
+Pi stores strict mode in the session. Resume and tree navigation restore the
+state of the current branch.
 
 For a final answer, the agent calls `say` alone with `final: true`.
 That ends the turn without another model reply.
@@ -231,7 +235,11 @@ Progress messages omit `final`, so later tool calls can still run.
 The extension adds STE rules through a named system prompt section.
 This also lets `pi-claude-bridge` send the rules to Claude Code.
 
-The agent can also check a draft itself, with the `ste_lint` tool.
+The agent can check one existing file with the `ste_lint` tool. Ask it to
+"use `ste_lint` to check `docs/guide.md`".
+
+The tool reads prose files and source comments. It takes a file path, not reply
+text. Codemode can call it too.
 
 ## One rule it skips
 

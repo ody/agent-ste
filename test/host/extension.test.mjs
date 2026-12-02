@@ -1,26 +1,58 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import steExtension from "../../extension.mjs";
 
 /** A minimal stand-in for ExtensionAPI, enough to drive the hooks. */
-function mockPi(options = () => ({ sections: { other: "Keep this instruction." } })) {
+function mockPi(
+  options = () => ({
+    sections: { other: "Keep this instruction." },
+    selectedTools: ["read"],
+  }),
+) {
   const handlers = new Map();
   const sent = [];
   const tools = [];
   const commands = [];
+  const active = ["read"];
+  const toolUpdates = [];
+  const notifications = [];
+  const entries = [];
+  let refuseSay = false;
+  let refuseRemoval = false;
+  let throwToolUpdates = false;
   const pi = {
     on: (event, handler) => handlers.set(event, handler),
     sendMessage: (message, options) => sent.push({ message, options }),
     registerTool: (definition) => tools.push(definition),
     registerCommand: (name, options) => commands.push({ name, options }),
+    appendEntry: (customType, data) => {
+      entries.push({ type: "custom", customType, data });
+    },
+    getActiveTools: () => active,
+    setActiveTools: (names) => {
+      toolUpdates.push([...names]);
+      if (throwToolUpdates) {
+        throw new Error("tool update failed");
+      }
+      if (refuseRemoval && active.includes("say") && !names.includes("say")) {
+        return;
+      }
+      if (!(refuseSay && names.includes("say") && !active.includes("say"))) {
+        active.splice(0, active.length, ...new Set(names));
+      }
+    },
   };
   const status = {};
   const ctx = {
+    sessionManager: { getBranch: () => entries },
     ui: {
       setStatus: (key, value) => {
         status[key] = value;
       },
-      notify: () => { },
+      notify: (message, level) => notifications.push({ message, level }),
     },
   };
   const event = { systemPrompt: "BASE" };
@@ -30,7 +62,22 @@ function mockPi(options = () => ({ sections: { other: "Keep this instruction." }
     event.systemPromptOptions = options();
     return emit("before_agent_start", event);
   };
-  return { pi, ctx, emit, sent, tools, commands, status, handlers, event, prompt };
+  return {
+    pi, ctx, emit, sent, tools, commands, status, handlers, event, prompt,
+    active, toolUpdates, notifications, entries,
+    refuseSayActivation: () => { refuseSay = true; },
+    refuseSayRemoval: () => { refuseRemoval = true; },
+    throwOnToolUpdate: () => { throwToolUpdates = true; },
+  };
+}
+
+async function withDirectory(run, base = tmpdir()) {
+  const directory = await mkdtemp(join(base, "agent-ste-extension-"));
+  try {
+    await run(directory);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 }
 
 function assistantMessage(text) {
@@ -61,6 +108,257 @@ test("registers the toggle and the self-check tool", () => {
     host.tools.map((t) => t.name),
     ["ste_lint", "say"],
   );
+  const say = host.tools.find((tool) => tool.name === "say");
+  assert.equal(say.exposure, "model-only");
+  assert.equal(say.defaultActive, false);
+  assert.deepEqual(host.active, ["read"]);
+  const lint = host.tools.find((tool) => tool.name === "ste_lint");
+  assert.deepEqual(lint.parameters.required, ["path"]);
+  assert.equal(lint.parameters.properties.text, undefined);
+});
+
+test("say follows every strict transition without redundant updates", async () => {
+  const host = mockPi();
+  steExtension(host.pi);
+  const command = host.commands.find((c) => c.name === "ste").options;
+
+  for (const stop of ["strict off", "off", ""]) {
+    await command.handler("strict", host.ctx);
+    assert.deepEqual(host.active, ["read", "say"]);
+    host.prompt();
+    assert.equal(host.toolUpdates.length, 1, "a synchronized run changes nothing");
+
+    await command.handler(stop, host.ctx);
+    assert.deepEqual(host.active, ["read"]);
+    assert.equal(host.entries.at(-1).data.strict, false);
+    assert.equal(host.toolUpdates.length, 2);
+    host.toolUpdates.length = 0;
+  }
+});
+
+test("session events and a new run remove stale say activation", () => {
+  const host = mockPi();
+  steExtension(host.pi);
+
+  for (const event of ["session_start", "session_tree"]) {
+    host.active.push("say");
+    host.emit(event, {});
+    assert.deepEqual(host.active, ["read"]);
+  }
+  host.active.push("say");
+  host.prompt();
+  assert.deepEqual(host.active, ["read"]);
+  assert.deepEqual(host.event.systemPromptOptions.selectedTools, ["read"]);
+});
+
+test("strict state restores on session start and tree navigation", async () => {
+  const original = mockPi();
+  steExtension(original.pi);
+  const command = original.commands.find((c) => c.name === "ste").options;
+  await command.handler("strict", original.ctx);
+
+  const resumed = mockPi();
+  resumed.entries.push(...original.entries);
+  steExtension(resumed.pi);
+  resumed.emit("session_start", {});
+  assert.deepEqual(resumed.active, ["read", "say"]);
+  resumed.prompt();
+  assert.match(resumed.event.systemPromptOptions.sections.ste, /strict mode/);
+  assert.deepEqual(resumed.event.systemPromptOptions.selectedTools, ["read", "say"]);
+
+  resumed.active.pop();
+  resumed.emit("session_tree", {});
+  assert.deepEqual(resumed.active, ["read", "say"]);
+  resumed.active.pop();
+  resumed.prompt();
+  assert.deepEqual(resumed.active, ["read", "say"]);
+});
+
+test("strict mode stays off when say cannot activate", async () => {
+  const host = mockPi();
+  steExtension(host.pi);
+  host.refuseSayActivation();
+  const command = host.commands.find((c) => c.name === "ste").options;
+
+  await command.handler("strict", host.ctx);
+  assert.deepEqual(host.active, ["read"]);
+  host.prompt();
+  assert.doesNotMatch(host.event.systemPromptOptions.sections.ste, /strict mode/);
+  const note = host.notifications.find((note) => /needs the say tool/.test(note.message));
+  assert.equal(note.level, "warning");
+  assert.equal(host.entries.at(-1).data.strict, false);
+});
+
+test("a deactivation failure warns without a retry", async () => {
+  const host = mockPi();
+  steExtension(host.pi);
+  const command = host.commands.find((c) => c.name === "ste").options;
+  await command.handler("strict", host.ctx);
+  host.refuseSayRemoval();
+
+  await command.handler("strict off", host.ctx);
+  assert.deepEqual(host.active, ["read", "say"]);
+  assert.equal(host.toolUpdates.length, 2);
+  const note = host.notifications.find((note) => /could not deactivate/.test(note.message));
+  assert.equal(note.level, "warning");
+});
+
+test("a thrown tool update restores normal mode", async () => {
+  const host = mockPi();
+  steExtension(host.pi);
+  host.throwOnToolUpdate();
+  const command = host.commands.find((c) => c.name === "ste").options;
+
+  await command.handler("strict", host.ctx);
+  assert.deepEqual(host.active, ["read"]);
+  assert.equal(host.entries.at(-1).data.strict, false);
+  assert.equal(host.notifications.at(-1).level, "warning");
+});
+
+test("ste_lint checks a Markdown file from the session directory", async () => {
+  await withDirectory(async (cwd) => {
+    await writeFile(join(cwd, "notes.md"), "We will initiate the rollout.");
+    const host = mockPi();
+    steExtension(host.pi);
+    const lint = host.tools.find((tool) => tool.name === "ste_lint");
+
+    const output = await lint.execute(
+      "1", { path: "@notes.md" }, undefined, undefined, { cwd },
+    );
+    assert.match(output.content[0].text, /1 hard, 0 soft/);
+    assert.equal(output.details.path, join(cwd, "notes.md"));
+    assert.equal(output.details.violations.length, 1);
+    assert.equal(
+      output.details.violations[0].ruleId,
+      "dictionary/not-approved-word",
+    );
+  });
+});
+
+test("ste_lint accepts clean and empty supported files", async () => {
+  await withDirectory(async (cwd) => {
+    await writeFile(join(cwd, "clean.md"), "Start the release now.");
+    await writeFile(join(cwd, "empty.md"), "");
+    const host = mockPi();
+    steExtension(host.pi);
+    const lint = host.tools.find((tool) => tool.name === "ste_lint");
+
+    for (const path of ["clean.md", "empty.md"]) {
+      const output = await lint.execute(
+        "1", { path }, undefined, undefined, { cwd },
+      );
+      assert.equal(output.content[0].text, "No violation.");
+      assert.deepEqual(output.details.violations, []);
+    }
+  });
+});
+
+test("ste_lint reads source comments and ignores identifiers", async () => {
+  await withDirectory(async (cwd) => {
+    await writeFile(
+      join(cwd, "code.ts"),
+      "const utilize = 1;\n// We will initiate the rollout.\n// We must utilize this.",
+    );
+    const host = mockPi();
+    steExtension(host.pi);
+    const lint = host.tools.find((tool) => tool.name === "ste_lint");
+
+    const output = await lint.execute(
+      "1", { path: "code.ts" }, undefined, undefined, { cwd },
+    );
+    assert.equal(output.details.violations.length, 2);
+    assert.equal(output.details.violations[0].line, 2);
+    assert.equal(output.details.violations[0].column, 12);
+    assert.equal(output.details.violations[1].line, 3);
+  });
+});
+
+test("ste_lint reports an unsupported file type", async () => {
+  await withDirectory(async (cwd) => {
+    await writeFile(join(cwd, "data.json"), '{"text":"We will initiate it."}');
+    const host = mockPi();
+    steExtension(host.pi);
+    const lint = host.tools.find((tool) => tool.name === "ste_lint");
+
+    const output = await lint.execute(
+      "1", { path: "data.json" }, undefined, undefined, { cwd },
+    );
+    assert.equal(output.content[0].text, "No lintable prose.");
+    assert.deepEqual(output.details, {
+      path: join(cwd, "data.json"),
+      violations: [],
+    });
+  });
+});
+
+test("ste_lint rejects a missing file and a directory", async () => {
+  await withDirectory(async (cwd) => {
+    const host = mockPi();
+    steExtension(host.pi);
+    const lint = host.tools.find((tool) => tool.name === "ste_lint");
+
+    await assert.rejects(
+      lint.execute("1", { path: "missing.md" }, undefined, undefined, { cwd }),
+      /ENOENT/,
+    );
+    await assert.rejects(
+      lint.execute("1", { path: "." }, undefined, undefined, { cwd }),
+      /not a file/,
+    );
+  });
+});
+
+test("ste_lint expands a home path", async () => {
+  await withDirectory(async (cwd) => {
+    await writeFile(join(cwd, "clean.md"), "Start the release now.");
+    const host = mockPi();
+    steExtension(host.pi);
+    const lint = host.tools.find((tool) => tool.name === "ste_lint");
+    const path = `~/${basename(cwd)}/clean.md`;
+
+    const output = await lint.execute(
+      "1", { path }, undefined, undefined, { cwd: tmpdir() },
+    );
+    assert.equal(output.content[0].text, "No violation.");
+    assert.equal(output.details.path, join(cwd, "clean.md"));
+  }, homedir());
+});
+
+test("ste_lint honors a pre-aborted signal before stat", async () => {
+  await withDirectory(async (cwd) => {
+    const host = mockPi();
+    steExtension(host.pi);
+    const lint = host.tools.find((tool) => tool.name === "ste_lint");
+    const controller = new AbortController();
+    controller.abort();
+
+    await assert.rejects(
+      lint.execute(
+        "1", { path: "missing.md" }, controller.signal, undefined, { cwd },
+      ),
+      { name: "AbortError" },
+    );
+  });
+});
+
+test("session start reads settings from the session directory", async () => {
+  await withDirectory(async (cwd) => {
+    await writeFile(
+      join(cwd, ".ste.json"),
+      '{"rules":{"dictionary/not-approved-word":"off"}}',
+    );
+    await writeFile(join(cwd, "notes.md"), "We will initiate the rollout.");
+    const host = mockPi();
+    host.ctx.cwd = cwd;
+    steExtension(host.pi);
+    host.emit("session_start", {});
+    const lint = host.tools.find((tool) => tool.name === "ste_lint");
+
+    const output = await lint.execute(
+      "1", { path: "notes.md" }, undefined, undefined, { cwd },
+    );
+    assert.equal(output.content[0].text, "No violation.");
+  });
 });
 
 test("layer 1 adds a named section without replacing the system prompt", () => {
@@ -328,7 +626,7 @@ test("the strict note reaches the model only after /ste strict", async () => {
   assert.match(sections().ste, /`say` tool/);
   assert.match(sections().ste, /Call `say` directly/);
   assert.match(sections().ste, /Do not call it through codemode or another tool/);
-  assert.match(sections().ste, /`ste_lint` directly or through codemode/);
+  assert.doesNotMatch(sections().ste, /`ste_lint`/);
   assert.match(sections().ste, /Write no prose outside that tool/);
 
   await command.handler("strict off", host.ctx);

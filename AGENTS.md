@@ -37,8 +37,13 @@ host alone, because the other two then drift.
 
 ## Pi integration only
 
-- Keep `say` at `exposure: "model-only"`.
-- Keep `ste_lint` callable through codemode.
+- Keep `say` at `exposure: "model-only"` and `defaultActive: false`.
+- Activate `say` in strict mode only. Reconcile it on mode changes, session
+  start, and tree navigation.
+- Store strict mode in a `ste-state` custom entry. Restore the latest state from
+  the current branch on resume and tree navigation.
+- Keep `ste_lint` file-only and callable through codemode. Its `path` argument
+  names one existing file on disk. It never checks reply text.
 - Keep Pi tool-routing instructions in `extension.mjs`.
 - Do not add them to the shared STE prompt or Claude Code hooks.
 
@@ -145,11 +150,12 @@ Three lessons paid for in this repo:
   under-reports sentence length. Join a block, split it, then map each offset
   back to a line and a column.
 
-
 - `string.to_graphemes` is slow on the JavaScript target. It cost 86% of lint
   time. One native regexp pass replaced it.
 - Build the engine once. `new_engine` compiles every regexp and the dictionary.
   A rebuild per call costs more than the whole scan.
+- Merge two masks with `list.map2`. A `list.drop` inside a map scans the list
+  again and makes a source file quadratic.
 
 Measure before you optimise. Two guesses in this repo were both wrong.
 

@@ -9,6 +9,11 @@
 
 import * as engine from "../../dist/ste/ste/select.mjs";
 
+/** True when the linter can read prose from this file type. */
+export function supportsPath(path) {
+  return engine.supports_path(path);
+}
+
 /**
  * The lintable view of a file, or undefined when the file holds no prose.
  *
